@@ -36,7 +36,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'custom_config', default_value=config),
         DeclareLaunchArgument(
-            'xacro_drone', default_value=default_xacro_path),
+            'xacro_path', default_value=default_xacro_path),
         DeclareLaunchArgument(
             'input_topic', default_value='/zed/aligned_pose'),
         DeclareLaunchArgument(
