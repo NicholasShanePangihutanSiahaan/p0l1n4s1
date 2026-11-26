@@ -13,7 +13,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 
 def generate_launch_description():
-    config = os.path.join(
+    default_config = os.path.join(
         get_package_share_directory('beehive_drone'), 'config', 'real.yaml')
     input_topic = LaunchConfiguration('input_topic')
     raw_input_topic = LaunchConfiguration('raw_input_topic')
@@ -22,6 +22,7 @@ def generate_launch_description():
     use_fixed_yaw_offset = LaunchConfiguration('use_fixed_yaw_offset')
     fixed_yaw_offset_degrees = LaunchConfiguration('fixed_yaw_offset_degrees')
     xacro_path = LaunchConfiguration('xacro_path')
+    config = LaunchConfiguration('config_file')
     
     default_xacro_path = os.path.join(
         get_package_share_directory('beehive_drone'),
@@ -44,20 +45,22 @@ def generate_launch_description():
             'fixed_yaw_offset_degrees', default_value='0.0'),
         DeclareLaunchArgument(
             'output_topic', default_value='/mavros/vision_pose/pose'),
-        Node(
-            package='beehive_drone',
-            executable='zed_frame_alignment',
-            name='zed_frame_alignment',
-            condition=IfCondition(use_alignment),
-            parameters=[config, {
-                'zed_pose_topic': raw_input_topic,
-                'use_fixed_yaw_offset': ParameterValue(
-                    use_fixed_yaw_offset, value_type=bool),
-                'fixed_yaw_offset_degrees': ParameterValue(
-                    fixed_yaw_offset_degrees, value_type=float),
-            }],
-            output='screen',
-        ),
+        DeclareLaunchArgument(
+            'config_file', default_value=default_config),
+        # Node(
+        #     package='beehive_drone',
+        #     executable='zed_frame_alignment',
+        #     name='zed_frame_alignment',
+        #     condition=IfCondition(use_alignment),
+        #     parameters=[config, {
+        #         'zed_pose_topic': raw_input_topic,
+        #         'use_fixed_yaw_offset': ParameterValue(
+        #             use_fixed_yaw_offset, value_type=bool),
+        #         'fixed_yaw_offset_degrees': ParameterValue(
+        #             fixed_yaw_offset_degrees, value_type=float),
+        #     }],
+        #     output='screen',
+        # ),
         Node(
             package="tf2_ros",
             executable="static_transform_publisher",
@@ -75,13 +78,10 @@ def generate_launch_description():
         ),
         Node(
             package='beehive_drone',
-            executable='vision_to_mavros',
-            name='vision_to_mavros',
+            executable='zed_mavros_alignment',
+            name='zed_mavros_alignment',
             condition=IfCondition(use_alignment),
-            parameters=[config, {
-                'input_topic': input_topic,
-                'output_topic': output_topic,
-            }],
+            parameters=[config],
             output='screen',
         ),
         Node(

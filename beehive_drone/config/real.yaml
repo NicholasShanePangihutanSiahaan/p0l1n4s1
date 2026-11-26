@@ -24,10 +24,18 @@ pcl_proc_node:
 
 vision_to_mavros:
   ros__parameters:
-    input_topic: /zed/zed_node/pose
+    input_topic: /zed/zed_node/odom
     output_topic: /mavros/vision_pose/pose
     replace_zero_timestamp: true
     is_log_receive: false
+
+
+zed_mavros_alignment:
+  ros__parameters:
+    input_topic: '/zed/zed_node/odom'
+    output_topic: '/mavros/vision_pose/pose'
+    ekf_topic: '/mavros/local_position/odom'
+    is_log_enabled: true
 
 flight_manager:
   ros__parameters:
@@ -134,6 +142,7 @@ position_setpoint_controller:
     minimum_tilt_cosine: 0.7
     max_terrain_correction: 1.0
     max_terrain_target_rate: 0.5
+
 
 # Dipakai jika real launch dialihkan ke kontrol kecepatan untuk tuning.
 velocity_controller:
