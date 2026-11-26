@@ -34,6 +34,8 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'raw_input_topic', default_value='/zed/zed_node/odom'),
         DeclareLaunchArgument(
+            'custom_config', default_value=config),
+        DeclareLaunchArgument(
             'xacro_drone', default_value=default_xacro_path),
         DeclareLaunchArgument(
             'input_topic', default_value='/zed/aligned_pose'),
@@ -104,7 +106,7 @@ def generate_launch_description():
             )
         ),
         launch_arguments={
-            'camera_name': 'zed2i',
+            'camera_name': 'zed',
             'camera_model': 'zed2i',
             'publish_urdf': 'true',
             'xacro_path': xacro_path,
