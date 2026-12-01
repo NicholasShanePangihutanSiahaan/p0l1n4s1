@@ -228,11 +228,6 @@ class PoseAlignment(Node):
             # Apply the same world yaw to position and orientation. Translation
             # anchors XY to the EKF at calibration; rangefinder-related Z is kept.
             if self.offset is not None:
-                c, s = math.cos(self.offset), math.sin(self.offset)
-                x, y = pose.position.x, pose.position.y
-                out.pose.position.x = c * x - s * y + self.translation[0]
-                out.pose.position.y = s * x + c * y + self.translation[1]
-                out.header.frame_id = self.frame
                 q = rotate_quaternion(q, self.offset)
 
             (

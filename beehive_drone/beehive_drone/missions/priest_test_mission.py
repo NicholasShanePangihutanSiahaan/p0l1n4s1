@@ -103,7 +103,7 @@ class PriestTestMission(BaseMissionStrategy):
                 fsm.get_logger().info("Hover pasca-takeoff selesai. Menunggu Perintah COMMAND_GOAL")
 
         elif fsm.state == "COMMAND_GOAL":
-            target_goal_x = 15.0
+            target_goal_x = 5.0
             target_goal_y = 0.0
             yaw_target = fsm.takeoff_yaw
             # fsm.get_logger().info(f"Bergerak ke ({target_goal_x}, {target_goal_y}) dengan yaw {yaw_target}", throttle_duration_sec=1.0)
