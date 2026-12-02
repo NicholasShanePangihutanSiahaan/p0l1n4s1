@@ -69,6 +69,7 @@ tree_mapper:
 
 mission_state_machine:
   ros__parameters:
+    use_yaw_offset: true
     # Default aman/kompatibel dengan penerbangan satu pohon yang telah diuji.
     mission_mode: single_tree
     # X: takeoff; Z lokal yang dicapai dipertahankan sampai hover setelah approach.
@@ -114,6 +115,7 @@ mission_state_machine:
 
 dynamic_orbit_controller:
   ros__parameters:
+    use_yaw_offset: true
     orbit_radius: 2.6
     orbit_altitude: 1.9
     orbit_velocity: 0.55

@@ -6,8 +6,8 @@ from rclpy.node import Node
 from copy import deepcopy
 from beehive_drone.mission_params import MissionConfig
 from geometry_msgs.msg import PoseStamped, Point
-from std_msgs.msg import Bool, String
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from std_msgs.msg import Bool, Float64, String
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
 def euler_to_quaternion(roll, pitch, yaw):
     """Fungsi pembantu untuk konversi sudut Euler ke Quaternion ROS"""
@@ -36,6 +36,8 @@ class DynamicOrbitController(Node):
         self.declare_parameter('orbit_timeout', 120.0)
         self.declare_parameter('radial_tolerance', 0.7)
         self.declare_parameter('yaw_offset', 0.0)
+        self.use_yaw_offset = self.declare_parameter('use_yaw_offset', False).value
+        self.alignment_yaw_offset = None
         self.declare_parameter('completion_tolerance_degrees', 3.0)
         self.declare_parameter('toleransi_radius_balik_dari_pause', 0.10)
         self.orbit_radius = float(self.get_parameter('orbit_radius').value)
@@ -78,6 +80,14 @@ class DynamicOrbitController(Node):
             self.pose_callback, 
             qos_sensor
         )
+        if self.use_yaw_offset:
+            alignment_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.yaw_offset_sub = self.create_subscription(
+                Float64, '/alignment', self.yaw_offset_cb, alignment_qos)
         self.target_sub = self.create_subscription(
             Point, 
             "/control/orbit_target", 
@@ -117,10 +127,25 @@ class DynamicOrbitController(Node):
         self.dt = 0.05
         self.timer = self.create_timer(self.dt, self.control_loop)
 
-        self.get_logger().info("Dynamic Orbit Controller (45-Deg Yaw Offset) Aktif.")
+        self.get_logger().info('Dynamic Orbit Controller aktif.')
 
     def pose_callback(self, msg):
         self.current_pose = msg
+
+    def yaw_offset_cb(self, msg):
+        if self.alignment_yaw_offset is None and math.isfinite(msg.data):
+            self.alignment_yaw_offset = float(msg.data)
+            self.get_logger().info(
+                f'Using MAVROS yaw offset {math.degrees(msg.data):.2f} deg from /alignment.')
+
+    def mavros_target_yaw(self, yaw_to_tree):
+        # The existing yaw_offset controls the camera angle relative to the
+        # tree bearing. The calibrated offset converts that angle to MAVROS.
+        yaw = yaw_to_tree - self.yaw_offset
+        if self.use_yaw_offset:
+            yaw += self.alignment_yaw_offset
+            return math.atan2(math.sin(yaw), math.cos(yaw))
+        return yaw
 
     def pause_callback(self, msg):
         if not self.is_paused and msg.data:
@@ -167,6 +192,14 @@ class DynamicOrbitController(Node):
         if self.is_paused:
             self.publish_status("ORBIT_PAUSED")
             return
+
+        if self.use_yaw_offset and self.alignment_yaw_offset is None:
+            if self.is_orbiting or self.transition_from_pause_to_orbit:
+                self.get_logger().warning(
+                    'Waiting for a calibrated yaw offset on /alignment before publishing orbit goals.',
+                    throttle_duration_sec=5.0,
+                )
+            return
         
         if self.transition_from_pause_to_orbit:
             self.publish_status("ORBIT_TRANSITION_FROM_PAUSE_TO_ORBIT")
@@ -200,7 +233,7 @@ class DynamicOrbitController(Node):
             yaw_to_tree = math.atan2(
                 self.tree_y - self.last_pose_before_pause.pose.position.y,
                 self.tree_x - self.last_pose_before_pause.pose.position.x)
-            target_yaw = yaw_to_tree - self.yaw_offset
+            target_yaw = self.mavros_target_yaw(yaw_to_tree)
     
             qx, qy, qz, qw = euler_to_quaternion(0, 0, target_yaw)
             sp = PoseStamped()
@@ -308,7 +341,7 @@ class DynamicOrbitController(Node):
         yaw_to_tree = math.atan2(
             self.tree_y - self.current_pose.pose.position.y,
             self.tree_x - self.current_pose.pose.position.x)
-        target_yaw = yaw_to_tree - self.yaw_offset
+        target_yaw = self.mavros_target_yaw(yaw_to_tree)
 
         qx, qy, qz, qw = euler_to_quaternion(0, 0, target_yaw)
 

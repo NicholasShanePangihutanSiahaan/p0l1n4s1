@@ -4,11 +4,12 @@ import math
 from copy import deepcopy
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from beehive_drone.mission_params import MissionConfig
 from beehive_drone.missions import MISSION_STRATEGIES
+from beehive_drone.zed_mavros_frame_alignment import rotate_quaternion
 from geometry_msgs.msg import PoseStamped, Point, Pose
-from std_msgs.msg import Bool, String, Float32
+from std_msgs.msg import Bool, String, Float32, Float64
 from std_srvs.srv import SetBool
 from uav_interfaces.msg import TreeArray, Tree, ActiveTree
 
@@ -94,6 +95,8 @@ class MissionStateMachine(Node):
         self.declare_parameter('align_yaw_tolerance_degrees', 7.5)
         self.declare_parameter('align_yaw_hold_time', 1.5)
         self.declare_parameter('require_frame_alignment', False)
+        self.use_yaw_offset = self.declare_parameter('use_yaw_offset', False).value
+        self.alignment_yaw_offset = None
         self.declare_parameter('runtime_auto_start', False)
         self.declare_parameter('runtime_mission_mode', '')
         self.declare_parameter('runtime_max_trees', -1)
@@ -230,6 +233,14 @@ class MissionStateMachine(Node):
         # Subscriber
         # ==========================================
         self.pose_sub = self.create_subscription(PoseStamped, "/mavros/local_position/pose", self.pose_cb, qos_sensor)
+        if self.use_yaw_offset:
+            alignment_qos = QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            self.yaw_offset_sub = self.create_subscription(
+                Float64, '/alignment', self.yaw_offset_cb, alignment_qos)
         self.flower_sub = self.create_subscription(Pose, "/mission/current_flower", self.flower_cb, 10)
         self.orbit_status_sub = self.create_subscription(String, "/control/orbit_status", self.orbit_status_cb, 10)
         self.tree_sub = self.create_subscription(TreeArray, "/map/trees", self.tree_cb, qos_map)
@@ -301,6 +312,17 @@ class MissionStateMachine(Node):
         return abs(float(self.current_pose.pose.position.z) - self.navigation_altitude)
 
     def pose_cb(self, msg):
+        if self.use_yaw_offset:
+            if self.alignment_yaw_offset is None:
+                return
+
+            # Give every mission strategy map-relative yaw, even when it reads
+            # the pose quaternion directly. Keep MAVROS XYZ and body tilt.
+            msg = deepcopy(msg)
+            q = msg.pose.orientation
+            q.x, q.y, q.z, q.w = rotate_quaternion(
+                (q.x, q.y, q.z, q.w), -self.alignment_yaw_offset)
+
         self.current_pose = msg
         self.last_pose_time = self.get_clock().now()
         # Pose pertama sebelum takeoff menjadi home dinamis. Salin nilainya,
@@ -319,6 +341,14 @@ class MissionStateMachine(Node):
             trees = decorate(trees)
         self.trees = trees
     def alignment_cb(self, msg): self.frame_alignment_ready = bool(msg.data)
+
+    def yaw_offset_cb(self, msg):
+        # The alignment bridge calibrates once. Keep the same offset for all
+        # headings captured during this run, including the saved home yaw.
+        if self.alignment_yaw_offset is None and math.isfinite(msg.data):
+            self.alignment_yaw_offset = float(msg.data)
+            # self.get_logger().info(
+            #     f'Using MAVROS yaw offset {math.degrees(msg.data):.2f} deg from /alignment.')
     
     def sprayer_toggle(self, status:bool):
         req = SetBool.Request()
@@ -425,6 +455,11 @@ class MissionStateMachine(Node):
 
     def normalize_angle(self, angle):
         return math.atan2(math.sin(angle), math.cos(angle))
+
+    def mavros_target_yaw(self, map_yaw):
+        if not self.use_yaw_offset:
+            return map_yaw
+        return self.normalize_angle(map_yaw + self.alignment_yaw_offset)
     
     def pub_current_tree(self, active_tree, is_orbiting=False):
         if active_tree is not None:
@@ -526,7 +561,7 @@ class MissionStateMachine(Node):
              if self.navigation_altitude is not None else self.flight_altitude)
         )
         
-        qx, qy, qz, qw = self.euler_to_quaternion(0, 0, yaw)
+        qx, qy, qz, qw = self.euler_to_quaternion(0, 0, self.mavros_target_yaw(yaw))
         goal.pose.orientation.x = qx
         goal.pose.orientation.y = qy
         goal.pose.orientation.z = qz
@@ -545,7 +580,7 @@ class MissionStateMachine(Node):
         # takeoff, pertahankan koordinat Z lokal yang benar-benar dicapai FC.
         goal.pose.position.z = float(z)
         
-        qx, qy, qz, qw = self.euler_to_quaternion(0, 0, yaw)
+        qx, qy, qz, qw = self.euler_to_quaternion(0, 0, self.mavros_target_yaw(yaw))
         goal.pose.orientation.x = qx
         goal.pose.orientation.y = qy
         goal.pose.orientation.z = qz
@@ -558,6 +593,11 @@ class MissionStateMachine(Node):
     # ==========================================
     def fsm_loop(self):
         if self.current_pose is None:
+            if self.use_yaw_offset and self.alignment_yaw_offset is None and self.start_requested:
+                self.get_logger().info(
+                    'WAIT_START: waiting for a calibrated yaw offset on /alignment.',
+                    throttle_duration_sec=2.0,
+                )
             return
 
         active = self.state not in ('WAIT_START', 'DONE', 'ABORT', 'MANUAL_OVERRIDE', 'MANUAL_SPRAY')
