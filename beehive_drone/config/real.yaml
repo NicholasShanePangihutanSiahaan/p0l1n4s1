@@ -32,6 +32,8 @@ vision_to_mavros:
 
 zed_mavros_alignment:
   ros__parameters:
+    perception_tf_parent_frame: base_link
+    perception_tf_child_frame: zed_base_link
     input_topic: '/zed/zed_node/odom'
     output_topic: '/mavros/vision_pose/pose'
     ekf_topic: '/mavros/local_position/odom'

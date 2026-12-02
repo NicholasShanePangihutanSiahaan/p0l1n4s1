@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ROS 2 fixed yaw alignment bridge (run stationary and disarmed).
 
-Dependencies: rclpy, geometry_msgs, nav_msgs, std_msgs (standard ROS 2).
+Dependencies: rclpy, geometry_msgs, nav_msgs, std_msgs, tf2_ros.
 Both inputs must describe the SAME body, in gravity-aligned ROS ENU frames.
 Apply the camera-to-body extrinsic upstream. No TF lookup is performed.
 
@@ -11,6 +11,9 @@ Parameters requested:
   use_odom: bool; True=Odometry for BOTH inputs, False=PoseStamped
   output_topic: string (a topic name cannot be a bool)
   is_log_enabled: bool
+  publish_perception_tf: bool; defaults to True
+  perception_tf_parent_frame: string; defaults to base_link
+  perception_tf_child_frame: string; defaults to zed_perception_base_link
 
 Outputs (relative to node namespace):
   alignment: Float64, fixed yaw rotation in radians, transient-local
@@ -20,11 +23,14 @@ Outputs (relative to node namespace):
     in radians AFTER the applied correction (Euler differences, not rotvec)
 
 Collects 30 timestamp-matched pairs with yaw-offset spread <=2 degrees.
-Publishes raw poses before alignment, then rotates position AND orientation.
-XY is anchored to the EKF position at calibration; Z is preserved unchanged
-because this bridge is intended for external XY with rangefinder height.
-The transform is frozen until restart. Readiness monitors yaw only; it does
-not certify position accuracy, mounting alignment, or flight readiness.
+The vision output forwards ZED position and applies the calibrated offset to
+its orientation. The perception TF applies the inverse yaw correction to the
+EKF body frame, with zero relative translation. It inherits all position
+coordinates from the parent, so the parent's XY must already use the planner's
+axes and origin. With PoseStamped input, the EKF pose must describe the
+configured parent since PoseStamped has no child_frame_id.
+
+The calibrated offset stays fixed until restart. Readiness monitors yaw only.
 Do not restart/recalibrate while flying. Stop any other vision pose publisher.
 """
 
@@ -40,9 +46,10 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import PoseStamped, Vector3Stamped
+from geometry_msgs.msg import PoseStamped, TransformStamped, Vector3Stamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64
+from tf2_ros import TransformBroadcaster
 
 
 def wrap(angle):
@@ -80,6 +87,20 @@ def rotate_quaternion(q, yaw):
     return (c * x - s * y, c * y + s * x, c * z + s * w, c * w - s * z)
 
 
+def perception_child_rotation(parent_orientation, yaw_offset):
+    """Express the inverse world-yaw correction in the EKF body's axes."""
+    x, y, z, w = parent_orientation
+
+    # World +Z expressed in the parent's coordinates (R_parent.T @ [0, 0, 1]).
+    # With roll or pitch, that axis differs from the parent's local +Z.
+    axis_x = 2.0 * (x * z - w * y)
+    axis_y = 2.0 * (y * z + w * x)
+    axis_z = 1.0 - 2.0 * (x * x + y * y)
+    half_angle = -0.5 * yaw_offset
+    sine = math.sin(half_angle)
+    return (axis_x * sine, axis_y * sine, axis_z * sine, math.cos(half_angle))
+
+
 class PoseAlignment(Node):
     def __init__(self):
         super().__init__('zed_pose_alignment')
@@ -94,6 +115,22 @@ class PoseAlignment(Node):
         ).value
         output = self.declare_parameter('output_topic', '/mavros/vision_pose/pose').value
         self.logging = self.declare_parameter('is_log_enabled', True).value
+
+        publish_perception_tf = self.declare_parameter('publish_perception_tf', True).value
+        self.perception_tf_parent = self.declare_parameter(
+            'perception_tf_parent_frame', 'base_link',
+        ).value
+        self.perception_tf_child = self.declare_parameter(
+            'perception_tf_child_frame', 'zed_perception_base_link',
+        ).value
+        self.perception_tf = None
+        if publish_perception_tf:
+            for frame in (self.perception_tf_parent, self.perception_tf_child):
+                if not frame or frame.startswith('/') or any(c.isspace() for c in frame):
+                    raise ValueError(f'Invalid perception TF frame ID: {frame!r}')
+            if self.perception_tf_parent == self.perception_tf_child:
+                raise ValueError('Perception TF parent and child must be distinct')
+            self.perception_tf = TransformBroadcaster(self)
 
         # Resolve names first so aliases cannot accidentally create a feedback loop.
         if len({
@@ -218,6 +255,9 @@ class PoseAlignment(Node):
                 self.buffers[source].remove(item)
                 self.compare(item, match) if source == 0 else self.compare(match, item)
 
+        if source == 1 and self.perception_tf is not None and self.offset is not None:
+            self.publish_perception_transform(msg, q)
+
         # Forward every valid vision sample, even if no EKF match is available.
         # Preserve measurement timestamps; publishing time is not capture time.
         if source == 0:
@@ -225,8 +265,7 @@ class PoseAlignment(Node):
             out.header = copy.deepcopy(msg.header)
             out.pose = copy.deepcopy(pose)
 
-            # Apply the same world yaw to position and orientation. Translation
-            # anchors XY to the EKF at calibration; rangefinder-related Z is kept.
+            # Keep the existing position passthrough and correct vision yaw.
             if self.offset is not None:
                 q = rotate_quaternion(q, self.offset)
 
@@ -238,6 +277,33 @@ class PoseAlignment(Node):
             ) = q
 
             self.output.publish(out)
+
+    def publish_perception_transform(self, msg, orientation):
+        if isinstance(msg, Odometry) and msg.child_frame_id != self.perception_tf_parent:
+            self.get_logger().warning(
+                f'Perception TF expected EKF body {self.perception_tf_parent!r}, '
+                f'got {msg.child_frame_id!r}. Check perception_tf_parent_frame.',
+                throttle_duration_sec=5.0,
+            )
+            return
+
+        if msg.header.frame_id in (self.perception_tf_parent, self.perception_tf_child):
+            self.get_logger().warning(
+                'Perception TF frame IDs must differ from the EKF pose world frame.',
+                throttle_duration_sec=5.0,
+            )
+            return
+
+        transform = TransformStamped()
+        transform.header.stamp = msg.header.stamp
+        transform.header.frame_id = self.perception_tf_parent
+        transform.child_frame_id = self.perception_tf_child
+        # The default zero translation keeps the child at the EKF body origin.
+        rotation = transform.transform.rotation
+        rotation.x, rotation.y, rotation.z, rotation.w = perception_child_rotation(
+            orientation, self.offset,
+        )
+        self.perception_tf.sendTransform(transform)
 
     def compare(self, vision, ekf):
         now = time.monotonic()
