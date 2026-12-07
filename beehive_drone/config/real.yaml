@@ -32,6 +32,9 @@ vision_to_mavros:
 
 zed_mavros_alignment:
   ros__parameters:
+    use_alignment: true
+    publish_twist: true
+    twist_output_topic: /mavros/vision_speed/speed_twist
     perception_tf_parent_frame: base_link
     perception_tf_child_frame: zed_base_link
     input_topic: '/zed/zed_node/odom'
@@ -55,6 +58,7 @@ tree_mapper:
   ros__parameters:
     frame_id: map
     merge_distance: 0.8
+    cutoff_radius: 2.0
     minimum_seen_count: 5
     min_radius: 0.10
     # BB node melaporkan radius dari ukuran bounding box objek, bukan hanya

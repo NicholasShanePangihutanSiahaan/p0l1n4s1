@@ -45,6 +45,16 @@ class TreeMapper(Node):
 
         # maksimum jarak agar dianggap pohon yang sama
         self.merge_distance = float(self.get_parameter("merge_distance").value)
+        self.cutoff_radius = float(
+            self.declare_parameter("cutoff_radius", self.merge_distance).value
+        )
+        if not (
+            math.isfinite(self.merge_distance)
+            and math.isfinite(self.cutoff_radius)
+            and 0.0 <= self.merge_distance <= self.cutoff_radius
+        ):
+            raise ValueError("Require 0 <= merge_distance <= cutoff_radius (metres)")
+
         self.minimum_seen_count = int(self.get_parameter("minimum_seen_count").value)
         self.min_radius = float(self.get_parameter("min_radius").value)
         self.max_radius = float(self.get_parameter("max_radius").value)
@@ -138,10 +148,18 @@ class TreeMapper(Node):
     def pcl_cylinders_callback(self, msg):
         """Masukkan cylinder PCL yang sedang terlihat ke database pohon."""
         for tracked in msg.cylinders:
-            # bb_pcl_proc_node sudah melakukan exact label filtering sebelum
-            # menerbitkan TrackedCylinderArray. Message TrackedCylinder tidak
-            # memiliki field ``type``; membaca field itu mematikan mapper saat
-            # deteksi pertama tiba.
+            # The cylinder producer puts the detected class on TrackedCylinder.
+            # Older message builds may omit the field entirely.
+            label = getattr(tracked, "type", None)
+            if label is None:
+                self.get_logger().warning(
+                    "TrackedCylinder.type is unavailable; rebuild pcl_cstm_msg with labels",
+                    throttle_duration_sec=5.0,
+                )
+                continue
+            if label != self.label_pohon:
+                continue
+
             cylinder = tracked.cylinder
             if not cylinder.is_valid or tracked.missed_count != 0:
                 continue
@@ -202,7 +220,7 @@ class TreeMapper(Node):
         ##################################################
         # Existing tree
         ##################################################
-        if nearest_id is not None and nearest_distance < self.merge_distance:
+        if nearest_id is not None and nearest_distance <= self.merge_distance:
             tree = self.tree_database[nearest_id]
             tree["count"] += 1
 
@@ -225,6 +243,11 @@ class TreeMapper(Node):
 
             tree["last_seen"] = time.time()
             self.get_logger().debug(f"Tree {nearest_id} updated")
+
+        # A nearby detection outside the merge radius is too close to
+        # register separately. Leave the existing tree and its confidence alone.
+        elif nearest_id is not None and nearest_distance < self.cutoff_radius:
+            return
 
         ##################################################
         # New tree

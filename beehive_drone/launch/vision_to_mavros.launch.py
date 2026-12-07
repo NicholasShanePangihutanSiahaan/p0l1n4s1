@@ -18,7 +18,6 @@ def generate_launch_description():
     input_topic = LaunchConfiguration('input_topic')
     raw_input_topic = LaunchConfiguration('raw_input_topic')
     output_topic = LaunchConfiguration('output_topic')
-    use_alignment = LaunchConfiguration('use_alignment')
     use_fixed_yaw_offset = LaunchConfiguration('use_fixed_yaw_offset')
     fixed_yaw_offset_degrees = LaunchConfiguration('fixed_yaw_offset_degrees')
     xacro_path = LaunchConfiguration('xacro_path')
@@ -39,8 +38,6 @@ def generate_launch_description():
             'xacro_path', default_value=default_xacro_path),
         DeclareLaunchArgument(
             'input_topic', default_value='/zed/aligned_pose'),
-        DeclareLaunchArgument(
-            'use_alignment', default_value='false'),
         DeclareLaunchArgument(
             'use_fixed_yaw_offset', default_value='false'),
         DeclareLaunchArgument(
@@ -82,19 +79,7 @@ def generate_launch_description():
             package='beehive_drone',
             executable='zed_mavros_alignment',
             name='zed_mavros_alignment',
-            condition=IfCondition(use_alignment),
             parameters=[config],
-            output='screen',
-        ),
-        Node(
-            package='beehive_drone',
-            executable='vision_to_mavros',
-            name='vision_to_mavros',
-            condition=UnlessCondition(use_alignment),
-            parameters=[config, {
-                'input_topic': raw_input_topic,
-                'output_topic': output_topic,
-            }],
             output='screen',
         ),
         IncludeLaunchDescription( # ZED2i Package

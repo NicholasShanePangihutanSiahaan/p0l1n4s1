@@ -11,6 +11,10 @@ Parameters requested:
   use_odom: bool; True=Odometry for BOTH inputs, False=PoseStamped
   output_topic: string (a topic name cannot be a bool)
   is_log_enabled: bool
+  use_alignment: bool; True forwards the original pose without calibration.
+    False preserves the existing fixed yaw calibration behavior (default).
+  publish_twist: bool; defaults to False
+  twist_output_topic: string; defaults to /mavros/vision_pose/vision_speed
   publish_perception_tf: bool; defaults to True
   perception_tf_parent_frame: string; defaults to base_link
   perception_tf_child_frame: string; defaults to zed_perception_base_link
@@ -22,7 +26,9 @@ Outputs (relative to node namespace):
   orientation_difference: Vector3Stamped, wrapped roll/pitch/yaw residual
     in radians AFTER the applied correction (Euler differences, not rotvec)
 
-Collects 30 timestamp-matched pairs with yaw-offset spread <=2 degrees.
+When calibration is enabled, collects 30 timestamp-matched pairs with
+yaw-offset spread <=2 degrees. Optional TwistStamped output expresses
+the ZED odometry twist in the same world axes as the forwarded position.
 The vision output forwards ZED position and applies the calibrated offset to
 its orientation. The perception TF applies the inverse yaw correction to the
 EKF body frame, with zero relative translation. It inherits all position
@@ -46,7 +52,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rclpy.qos import qos_profile_sensor_data
-from geometry_msgs.msg import PoseStamped, TransformStamped, Vector3Stamped
+from geometry_msgs.msg import PoseStamped, TransformStamped, TwistStamped, Vector3Stamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool, Float64
 from tf2_ros import TransformBroadcaster
@@ -83,8 +89,23 @@ def rotate_quaternion(q, yaw):
     x, y, z, w = q
     s, c = math.sin(yaw / 2), math.cos(yaw / 2)
 
-    # Left multiplication applies yaw in the world frame, matching XY rotation.
+    # Left multiplication changes the orientation about world +Z.
     return (c * x - s * y, c * y + s * x, c * z + s * w, c * w - s * z)
+
+
+def rotate_vector(q, vector):
+    """Rotate a child-frame vector into the parent frame using a unit quaternion."""
+    x, y, z, w = q
+    vx, vy, vz = vector
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+
+    return (
+        vx + w * tx + y * tz - z * ty,
+        vy + w * ty + z * tx - x * tz,
+        vz + w * tz + x * ty - y * tx,
+    )
 
 
 def perception_child_rotation(parent_orientation, yaw_offset):
@@ -115,6 +136,13 @@ class PoseAlignment(Node):
         ).value
         output = self.declare_parameter('output_topic', '/mavros/vision_pose/pose').value
         self.logging = self.declare_parameter('is_log_enabled', True).value
+        self.pose_passthrough = self.declare_parameter('use_alignment', False).value
+        publish_twist = self.declare_parameter('publish_twist', False).value
+        twist_topic = self.declare_parameter(
+            'twist_output_topic', '/mavros/vision_pose/vision_speed',
+        ).value
+        self.twist_output = None
+        self.last_twist_stamp = 0
 
         publish_perception_tf = self.declare_parameter('publish_perception_tf', True).value
         self.perception_tf_parent = self.declare_parameter(
@@ -124,7 +152,7 @@ class PoseAlignment(Node):
             'perception_tf_child_frame', 'zed_perception_base_link',
         ).value
         self.perception_tf = None
-        if publish_perception_tf:
+        if publish_perception_tf and not self.pose_passthrough:
             for frame in (self.perception_tf_parent, self.perception_tf_child):
                 if not frame or frame.startswith('/') or any(c.isspace() for c in frame):
                     raise ValueError(f'Invalid perception TF frame ID: {frame!r}')
@@ -147,6 +175,8 @@ class PoseAlignment(Node):
         )
 
         self.output = self.create_publisher(PoseStamped, output, 10)
+        if publish_twist:
+            self.twist_output = self.create_publisher(TwistStamped, twist_topic, 10)
         self.alignment_pub = self.create_publisher(Float64, 'alignment', latched)
         self.set_pub = self.create_publisher(Bool, 'alignment_set', latched)
         self.ready_pub = self.create_publisher(Bool, 'alignment_ready', latched)
@@ -176,16 +206,32 @@ class PoseAlignment(Node):
             msg_type, self.input_topic, lambda m: self.receive(m, 0),
             qos_profile_sensor_data,
         )
-        self.sub_ekf = self.create_subscription(
-            msg_type, self.ekf_topic, lambda m: self.receive(m, 1),
-            qos_profile_sensor_data,
+        if not self.pose_passthrough:
+            self.sub_ekf = self.create_subscription(
+                msg_type, self.ekf_topic, lambda m: self.receive(m, 1),
+                qos_profile_sensor_data,
+            )
+            self.timer = self.create_timer(0.2, self.check_freshness)
+
+        # Reuse the pose subscription when it already reads the ZED odometry.
+        zed_odom = '/zed/zed_node/odom'
+        self.twist_from_pose_input = (
+            publish_twist
+            and use_odom
+            and self.resolve_topic_name(self.input_topic) == self.resolve_topic_name(zed_odom)
         )
-        self.timer = self.create_timer(0.2, self.check_freshness)
+        if publish_twist and not self.twist_from_pose_input:
+            self.sub_twist = self.create_subscription(
+                Odometry, zed_odom, self.publish_vision_twist, qos_profile_sensor_data,
+            )
 
         # A transform being set and its yaw being verified are separate states.
         self.set_pub.publish(Bool(data=False))
         self.ready_pub.publish(Bool(data=False))
-        self.log('Forwarding raw poses. Keep stationary and disarmed during alignment.')
+        if self.pose_passthrough:
+            self.log('Pose passthrough enabled.')
+        else:
+            self.log('Forwarding raw poses. Keep stationary and disarmed during alignment.')
 
     def log(self, message):
         if self.logging:
@@ -244,6 +290,15 @@ class PoseAlignment(Node):
         self.input_frames[source] = frame
         self.last_stamps[source] = stamp
 
+        if self.pose_passthrough:
+            out = PoseStamped()
+            out.header = msg.header
+            out.pose = pose
+            self.output.publish(out)
+            if self.twist_from_pose_input:
+                self.publish_vision_twist(msg)
+            return
+
         # Match within 50 ms; remove both samples to avoid counting either twice.
         item = (stamp, copy.deepcopy(pose), q, msg.header.frame_id)
         self.buffers[source].append(item)
@@ -277,6 +332,38 @@ class PoseAlignment(Node):
             ) = q
 
             self.output.publish(out)
+            if self.twist_from_pose_input:
+                self.publish_vision_twist(msg)
+
+    def publish_vision_twist(self, msg):
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - stamp) / 1e9
+        if stamp <= self.last_twist_stamp or not -0.1 <= age <= 0.5:
+            return
+
+        try:
+            orientation = quaternion(msg.pose.pose.orientation)
+        except ValueError:
+            return
+
+        linear = msg.twist.twist.linear
+        angular = msg.twist.twist.angular
+        linear_body = (linear.x, linear.y, linear.z)
+        angular_body = (angular.x, angular.y, angular.z)
+        if not all(math.isfinite(v) for v in (*linear_body, *angular_body)):
+            return
+
+        # Odometry twist uses child-frame axes. Rotate it with raw ZED attitude
+        # since forwarded position stays in the original ZED world axes.
+        out = TwistStamped()
+        out.header = msg.header
+        linear_world = rotate_vector(orientation, linear_body)
+        angular_world = rotate_vector(orientation, angular_body)
+        out.twist.linear.x, out.twist.linear.y, out.twist.linear.z = linear_world
+        out.twist.angular.x, out.twist.angular.y, out.twist.angular.z = angular_world
+
+        self.last_twist_stamp = stamp
+        self.twist_output.publish(out)
 
     def publish_perception_transform(self, msg, orientation):
         if isinstance(msg, Odometry) and msg.child_frame_id != self.perception_tf_parent:
